@@ -14,6 +14,7 @@ import (
 	"web_app/03-dao/redis"
 	logger "web_app/04-logger"
 	models "web_app/05-models"
+	"web_app/07-pkg/jwt"
 	snowflask "web_app/07-pkg/snowflake"
 	"web_app/settings"
 
@@ -22,6 +23,10 @@ import (
 )
 
 func main() {
+	if err := jwt.ValidateConfig(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	// 1:加载配置
 	if err := settings.Init(); err != nil {
 		fmt.Printf("init settings failed err:%v\n", err)

@@ -9,8 +9,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func GetChat(c *gin.Context) { // c内部自带w,r
+func GetChat(c *gin.Context) { // c内部自带w,r	断开后再连接才会再次执行
 	jwt := c.Query("token")
+	// roomid := c.Query("room_id")
+	roomid := c.DefaultQuery("room_id", "lobby")
 	claims, err := logic.VerifyToken(jwt) // 判断token是否合法
 	if err != nil {
 		pkg.ResponseError(c, pkg.CodeInvalidToken)
@@ -28,13 +30,15 @@ func GetChat(c *gin.Context) { // c内部自带w,r
 	}
 	defer con.CloseNow()
 	username := claims.UserName
+
 	// 填充client数据
 	client := &models.Client{
 		Conn:     con, // Accept 返回的那条连接,代表这个用户
 		UID:      uid, // 刚从token里解析出来的用户身份
 		Username: username,
 		Send:     make(chan []byte, 256), // 新建一个缓冲256的信道
-		Hub:      models.GlobalHub,
+		Hub:      models.GlobalHub,       // 一个新的hub,专属于改用户的
+		RoomID:   roomid,
 	}
 	// 注册client
 	models.GlobalHub.Register(client)

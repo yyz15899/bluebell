@@ -9,6 +9,11 @@ import (
 
 func Init() (err error) { // 读取配置
 	viper.SetConfigFile("config.yaml")
+	// 双实例测试
+	if err := viper.BindEnv("app.port", "BLUEBELL_PORT"); err != nil {
+		return err
+	}
+	//
 	viper.AddConfigPath(".") // 使用相对路径
 
 	err = viper.ReadInConfig()

@@ -184,6 +184,7 @@ func GetPostListByHot(page, size int64) ([]*models.ApiPostDetail, error) {
 
 }
 
+// 组合community与user post
 func AssemblePostDetails(posts []*models.Post) ([]*models.ApiPostDetail, error) {
 	// 收集所有authorid 然后批量从数据库里取出username(查user)
 	idset := make(map[int64]struct{}) // 证明一个key为int64  value为空结构体的集合

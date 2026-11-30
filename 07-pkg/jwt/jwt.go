@@ -2,13 +2,26 @@ package jwt
 
 import (
 	"errors"
+	"os"
+	"sync"
 	"time" // 注意导入 time 包
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// 定义密钥（实际项目中建议从配置文件获取）
-var mySecret = []byte("夏天夏天")
+var signingKey = sync.OnceValues(func() ([]byte, error) {
+	key := os.Getenv("BLUEBELL_JWT_SECRET")
+	if len(key) < 32 {
+		return nil, errors.New("BLUEBELL_JWT_SECRET must contain at least 32 bytes")
+	}
+	return []byte(key), nil
+})
+
+// ValidateConfig checks the shared signing key before the server starts.
+func ValidateConfig() error {
+	_, err := signingKey()
+	return err
+}
 
 const TokenExpireDuration = time.Hour * 2 // token 有效期, 登录存 redis 也用这个
 
@@ -25,24 +38,28 @@ func GenToken(userid int64, username string) (string, error) {
 		UserId:   userid,
 		UserName: username,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour * 2)), // 注意 Add 的 A 大写
-			Issuer:    "my-app",                                          // 签发人
-			IssuedAt:  jwt.NewNumericDate(time.Now()),                    // 签发时间
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(TokenExpireDuration)), // 注意 Add 的 A 大写
+			Issuer:    "my-app",                                                // 签发人
+			IssuedAt:  jwt.NewNumericDate(time.Now()),                          // 签发时间
 		},
 	}
 	// 使用指定签名方法创建获取 token 对象
 	// 使用 HS256 加密claims 数据
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	// 使用密钥签名并获得完整的编码后的字符串 Token
-	return token.SignedString(mySecret)
+	key, err := signingKey()
+	if err != nil {
+		return "", err
+	}
+	return token.SignedString(key)
 }
 
 // ParseToken 解析jwt Token
 func ParseToken(tokenString string) (*MyClaims, error) {
 	// 解析 Token
 	token, err := jwt.ParseWithClaims(tokenString, &MyClaims{}, func(token *jwt.Token) (interface{}, error) {
-		return mySecret, nil
-	})
+		return signingKey()
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil {
 		return nil, err
 	}

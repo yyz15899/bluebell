@@ -1,10 +1,13 @@
-# bluebell
+# Bluebell 社区论坛与实时聊天室
 
-一个基于 Go 的论坛 / 社区后端服务，采用经典分层架构（routes → controller → logic → dao），
-使用 MySQL 持久化 + Redis 做投票与热榜缓存，JWT 做无状态鉴权；
-基于 coder/websocket 实现了 Hub 模式的 WebSocket 实时聊天。
+Bluebell 用 Go 提供社区帖子、投票热榜和房间聊天，前端使用 Vue 与 Vite。同一房间的用户可以连接到不同的 Go 实例，通过 Redis Pub/Sub 实时收发消息。
 
----
+| 从哪里读起 | 一条请求怎样走完 |
+|---|---|
+| [账号与登录](06-middlewares/auth.go) | 登录后签发 JWT，受保护的 HTTP 路由校验令牌并核对 Redis 登录态。 |
+| [社区与帖子](02-logic/post.go) | Gin 接收请求，业务层组织社区、作者与帖子数据，GORM 负责 MySQL 读写。 |
+| [投票与热榜](03-dao/redis/vote.go) | Redis ZSet 记录投票方向与净票数，后台按票数和发布时间重算热榜，并定时将票数同步至 MySQL。 |
+| [房间聊天](05-models/hub.go) | WebSocket 读泵将消息发布到房间频道，各实例订阅后由本机 Hub 分发给房间成员。 |
 
 ## 目录
 
@@ -15,7 +18,7 @@
 - [配置说明](#配置说明)
 - [接口清单](#接口清单)
 - [核心设计](#核心设计)
-- [WebSocket 聊天（Hub 模式）](#websocket-聊天hub-模式)
+- [跨实例房间聊天](#跨实例房间聊天)
 - [统一响应与错误处理](#统一响应与错误处理)
 - [数据库表结构](#数据库表结构)
 - [开发说明](#开发说明)
@@ -49,6 +52,7 @@ bluebell/
 ├── config.yaml                 本地配置（含密码，已被 .gitignore 排除）
 ├── .air.toml                   air 热重载配置
 │
+├── frontend/                   Vue 聊天与论坛页面，Vite 开发代理
 ├── 00-routes/                  路由注册
 │   └── routes.go               所有路由 + 中间件挂载点
 │
@@ -86,7 +90,7 @@ bluebell/
 │   ├── community.go            Community / CommunityDetail
 │   ├── post.go                 Post / ParamCreatePost / ParamPostList / ApiPostDetail
 │   ├── params.go               ParamSignUp / ParamSignIn / ParamUpdate
-│   ├── hub.go                  Hub（注册表 + 广播）/ Client（连接 + 双泵）/ 全局单例
+│   ├── hub.go                  房间成员、订阅生命周期、连接读写与本地广播
 │   ├── message.go              Message：聊天广播的 JSON 消息体
 │   └── creat_table.sql         建表脚本 + 初始社区数据
 │
@@ -168,9 +172,22 @@ mysql -u root -p db_1 < 05-models/creat_table.sql
 
 ### 3. 配置
 
-复制并按实际环境修改 `config.yaml`（见下一节）。该文件已被 `.gitignore` 排除。
+在项目根目录按下方「配置说明」创建 `config.yaml`，填入实际连接参数。该文件已被 `.gitignore` 排除。
 
 ### 4. 运行
+
+启动前设置 `BLUEBELL_JWT_SECRET`。所有后端实例需要相同的高强度随机密钥（至少 32 字节）。部署时通过密钥管理服务或进程环境注入。更换密钥并重启后，用户需重新登录。
+
+本地 PowerShell 可在父终端执行一次以下命令，再从该终端打开两个子 PowerShell 启动后端，让它们继承同一个值。此命令只设置当前进程环境，每次重新生成都会轮换密钥。
+
+```powershell
+$keyBytes = New-Object byte[] 32
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($keyBytes) } finally { $rng.Dispose() }
+$env:BLUEBELL_JWT_SECRET = [Convert]::ToBase64String($keyBytes)
+Start-Process powershell
+Start-Process powershell
+```
 
 ```bash
 # 方式一：直接运行
@@ -186,13 +203,16 @@ air
 
 服务默认监听 `:8080`。
 
-### 5. 验证
+### 5. 启动前端并验证
 
-```bash
-curl http://localhost:8080/api/v1/community
+在另一个终端进入项目的 `frontend` 目录，安装依赖并启动 Vite（需要 Node.js 和 npm）。
+
+```powershell
+npm ci
+npm run dev -- --port 5174 --strictPort
 ```
 
----
+打开 http://localhost:5174 注册并登录，可浏览社区、发帖、投票，或进入 [/chat?room_id=demo](http://localhost:5174/chat?room_id=demo)。默认开发代理把 HTTP 与 WebSocket 请求都转给本机 8080。
 
 ## 配置说明
 
@@ -263,6 +283,7 @@ Base URL：`/api/v1`
 | GET | `/community/:id` | 社区详情 | Path: `id` |
 | POST | `/post` | 发布帖子 | Body: `community_id`, `title`, `content` |
 | GET | `/post/:postid` | 帖子详情 | Path: `postid` |
+| PATCH | `/post/:postid` | 编辑帖子 | Path: `postid` |
 | DELETE | `/post/:postid` | 删除帖子（仅作者本人） | Path: `postid` |
 | GET | `/posts` | 帖子分页列表 | Query: `community_id`, `page`, `size` |
 | GET | `/posts/hot` | 热榜分页 | Query: `page`, `size` |
@@ -306,26 +327,9 @@ curl -X POST http://localhost:8080/api/v1/like \
 
 ### WebSocket 接口
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/ws?token=<JWT>` | 建立聊天连接（全双工长连接） |
+浏览器连接 `/api/v1/ws?token=<JWT>&room_id=demo`。握手处理器校验 JWT，从令牌中取用户身份，保存连接的房间号。省略房间参数时进入 `lobby`。
 
-该路由注册在 JWT 中间件**之外**，token 通过 URL query 传递、由 controller 内手动验签——
-因为浏览器发起 WebSocket 握手时无法携带自定义 `Authorization` 头。
-token 无效返回 `{"code":1006}`；curl 等非 WebSocket 客户端访问会得到 `426 Upgrade Required`（预期现象）。
-
-连接建立后，服务端把每条消息以 JSON 广播给**所有在线用户**（含发送者回显）：
-
-```json
-{"uid": 7083544471932928, "username": "xiaobao", "msg": "hello", "send_time": 1790082516}
-```
-
-- 客户端只需发送 `{"msg":"正文"}`；`uid` / `username` / `send_time` 由服务端覆盖填充，
-  伪造身份字段无效
-- 服务端每 30s ping 一次探活，10s 内无 pong 判定掉线并清理
-- 非 JSON 内容的消息会被服务端直接丢弃
-
----
+客户端发送 `{"msg":"你好"}`。服务端补上用户 ID、用户名和发送时间，同房间的在线连接（含发送者）收到 JSON 消息。浏览器打开的聊天页面会把地址栏中的 `room_id` 传入 WebSocket 握手。
 
 ## 核心设计
 
@@ -429,48 +433,34 @@ if c, ok := communityMap[p.CommunityID]; ok && c != nil {
 - **优雅关机**：监听 `SIGINT` / `SIGTERM`，用 5 秒超时的 context 执行 `srv.Shutdown()`，
   并注册 `defer` 依次关闭 MySQL 连接池与 Redis 客户端
 
-### 8. WebSocket 聊天：Hub 模式
+## 跨实例房间聊天
 
-REST 接口是"一请求一函数"，聊天是"一连接两 goroutine + 一个常驻 Hub"。
-设计参考 gorilla/websocket 的 chat 示例，API 适配 coder/websocket
-（其契约：**同一条连接最多 1 个读 goroutine + 1 个写 goroutine**，恰好对应双泵模型）。
+1. 用户进入房间，本机 Hub 记录连接。本实例首个房间成员触发 Redis 订阅，后续成员共用同一个订阅。
+2. 用户发言时，读泵校准消息中的用户身份与时间，将 JSON 发布到 `room:<room_id>:pubsub`。[发布与订阅](03-dao/redis/infra.go)
+3. 各订阅实例收到消息后，只遍历本机目标房间的成员，将消息放入各自的发送队列。写泵写回 WebSocket，发送队列已满的连接由 Hub 移除。
+4. 最后一个本机成员退出时，Hub 取消房间上下文，订阅循环退出并关闭 Redis 订阅。其他实例继续服务各自的连接。Pub/Sub 面向在线投递，聊天记录目前不落库。
 
-```
-                        ┌────────────────────────────────────┐
-                        │            Hub.Run (单goroutine)    │
-   controller           │   for + select 三分支:              │
- ┌──────────┐  register │                                    │
- │ 握手/验签  │ ────────►│  register:   clients[c] = true     │
- │ 构造Client│           │  unregister: delete + close(send)  │
- │ go 写泵   │           │              (守卫防 double-close)  │
- │ 当前goroutine进读泵   │  broadcast:  遍历 clients 塞 send   │
- └──────────┘           │              (满则踢: select+default)│
-                        └────────────────────────────────────┘
-   读泵 ReadPump                    │  broadcast 通道
-   连接→Unmarshal→服务端补身份→Marshal│
-                                  ▼
-   写泵 WritePump:  for-select { msg := <-send → Conn.Write
-                                 ticker.C   → Conn.Ping(探活) }
+### 双实例验证
+
+保留上面的后端 A（8080）和前端 A（5174）。以下两组命令在两个新的 PowerShell 终端中分别运行，两套服务使用同一个 Redis。
+
+```powershell
+# 项目根目录，启动后端 B
+$env:BLUEBELL_PORT = '8081'
+go run .
 ```
 
-关键决策：
+```powershell
+# frontend 目录，启动前端 B
+$env:BLUEBELL_API_TARGET = 'http://127.0.0.1:8081'
+npm run dev -- --port 5175 --strictPort
+```
 
-- **Hub 与库解耦**：Hub 只玩 channel 和 map，不 import websocket——模式可复用到任何长连接服务
-- **单 goroutine 持有 map**：`clients` 只被 `Hub.Run` 读写（读也不行），
-  注册/注销都走 channel 提交，天然无锁并发安全
-- **慢客户端踢出**：广播时 `select + default`，信箱（缓冲 256）塞不下说明消费太慢，
-  当场 `delete + close`，避免一个死连接卡死整个 Hub（背压取舍）
-- **close 权归 Hub**：`send` channel 只有 Hub 能 close（先删 map 再 close 防往已关闭通道投递），
-  写泵用 `for msg := range` 感知关闭并退出；unregister 分支带 `if _, ok` 守卫
-  防止"踢出 + 正常退出"双路径重复 close 导致 panic
-- **身份不可信**：客户端发来的 `uid` / `username` 一律丢弃，由服务端用 JWT 解析出的身份覆盖
-- **gin.Context 不进泵**：HTTP handler 返回后 context 会被回收复用，
-  常驻泵自己 `context.Background()` 做父 ctx，**每次 Write/Ping 用 `WithTimeout` 派生子 ctx**
-  （超时粒度是"每次操作"而非"整个连接"，父 ctx 挂全局限时会把活连接误杀）
-- **分层归属**：Hub/Client/Message 是内存领域对象，放 `05-models`（不碰 HTTP、不碰 dao、只被引用）；
-  聊天路由注册在 JWT 中间件之外，验签在 controller 内完成
+分别从 [A 页面](http://localhost:5174/chat?room_id=cross-test) 和 [B 页面](http://localhost:5175/chat?room_id=cross-test) 登录并进入同一房间。两边互发消息，预期各收到一次。另开不同房间应收不到这些消息。
 
----
+在 Redis CLI 运行 `PUBSUB NUMSUB room:cross-test:pubsub`。当两个实例各有成员时订阅数为 2；在 A 实例再开一个同房间页面仍为 2。离开 A 实例的全部该房间页面后降为 1，重新进入后回到 2。检查时使用普通 Redis CLI 连接，手动订阅该频道的客户端也会计入结果。
+
+这组命令用于聊天联调。涉及双实例同时创建用户或帖子时，为不同实例分配不同的 Snowflake 机器号。每个后端进程也都会启动票数同步和热榜定时任务。
 
 ## 统一响应与错误处理
 
@@ -612,7 +602,6 @@ gofmt -l .         # 格式检查
 - [ ] `07-pkg/code.go` —— `CodeVoteDirectionInvalid` 文案"这个帖子您没有点赞"与语义不符
 - [ ] `03-dao/redis/keys.go` —— `keyPostScoreZSet` 为死常量，实际用的是 `post:hotscore`
 - [ ] `05-models/post.go` —— `Post` 缺 `UpdateTime` 字段（建表 SQL 中有该列）
-- [ ] `07-pkg/jwt/jwt.go` —— `mySecret` 硬编码；`GenToken` 内重复写死过期时间，未复用 `TokenExpireDuration`
 - [ ] `02-logic/post.go` —— `SyncPostVoteNumSQL` 每 5 分钟全量 UPDATE，可改为仅同步有变化的帖子
 - [ ] `02-logic/post.go::PostLike` —— 并发场景下「检查-写入」非原子，同一用户并发请求可能重复计数
 
@@ -620,7 +609,6 @@ gofmt -l .         # 格式检查
 
 - [ ] 帖子按票数排序的接口（`post:vote_num` 已就绪，缺对外接口）
 - [ ] 用户信息查询接口（发帖列表中作者名已返回，但无独立用户主页接口）
-- [ ] 帖子编辑功能（`update_time` 字段与索引已就绪）
 - [ ] 单元测试与集成测试
 
 ### 聊天功能后续计划
