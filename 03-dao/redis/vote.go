@@ -9,36 +9,29 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// 使用pipline将两步绑定执行
-func DoVote(postid int64, userid int64, direction int64, delta int64) error {
-	ctx := context.Background()
-	pipeline := RDB.TxPipeline()
-	value := redis.Z{
-		Score:  float64(direction),
-		Member: strconv.FormatInt(userid, 10),
-	}
-	pipeline.ZAdd(ctx, GetKeyForPostVote(postid), value)
-	pipeline.ZIncrBy(ctx, GetKeyForVoteNum(), float64(delta), strconv.FormatInt(postid, 10))
+// 如果只把写操作放进事务，A/B 可能都先读到 0，再各自加 1。
+// 在同一段 Lua 里读、判重和写回，B 执行时就能看到 A 更新后的方向。
+var voteScript = redis.NewScript(`
+local uid, pid = ARGV[1], ARGV[2]
+local direction = tonumber(ARGV[3])
+local old = tonumber(redis.call("ZSCORE", KEYS[1], uid) or "0")
+if old == direction then
+    return 0
+end
 
-	_, err := pipeline.Exec(ctx)
-	if err != nil {
-		return err
-	}
-	return nil
-}
+-- 从 +1 改为 -1，要先抵消原来的赞再计入踩，所以 delta = -1 - (+1) = -2。
+local delta = direction - old
+-- Lua 出错不会回滚。上面的 ZSCORE 已检查方向键，先更新净票，避免计数失败却记下方向。
+redis.call("ZINCRBY", KEYS[2], delta, pid)
+redis.call("ZADD", KEYS[1], direction, uid)
+return 1
+`)
 
-// Check 返回该用户对该帖子的投票方向(like):1赞 -1踩 0没投过
-func CheckLike(postid int64, userid int64) (int64, error) {
-	ctx := context.Background()
-	like, err := RDB.ZScore(ctx, GetKeyForPostVote(postid), strconv.FormatInt(userid, 10)).Result() // 查看当前userid的用户的分数(票数)
-	// like存的是0 1 -1 表示投票方向
-	if errors.Is(err, redis.Nil) { // 没投过(like=0)
-		return 0, nil
-	}
-	if err != nil { // 本体错误
-		return 0, err
-	}
-	return int64(like), nil
+// DoVote 返回本次是否改变了投票方向。ID 在 Lua 中保留为字符串，避免大整数丢失精度。
+func DoVote(postid, userid, direction int64) (bool, error) {
+	keys := []string{GetKeyForPostVote(postid), GetKeyForVoteNum()}
+	changed, err := voteScript.Run(context.Background(), RDB, keys, userid, postid, direction).Int64()
+	return changed == 1, err
 }
 
 // post的7天窗口期

@@ -265,27 +265,18 @@ func PostLike(p *models.PostLikeData, uid int64) error {
 		return pkg.NewBizError(pkg.CodeVoteTimeExpired)
 	}
 
-	// 查询之前是否点过赞
-	direction, err := redis.CheckLike(p.PostID, uid)
-	if err != nil { // redis本体err
-		zap.L().Error("check like failed", zap.Error(err), zap.Int64("post_id", p.PostID))
+	changed, err := redis.DoVote(p.PostID, uid, p.Direction)
+	if err != nil {
+		zap.L().Error("redis vote failed", zap.Error(err), zap.Int64("post_id", p.PostID))
 		return pkg.WrapBizError(pkg.CodeServerBusy, err)
 	}
-	if direction == p.Direction {
+	if !changed {
 		if p.Direction == models.PostLike {
 			return pkg.NewBizError(pkg.CodeLikeRepeat)
 		}
 		return pkg.NewBizError(pkg.CodeUnLikeRepeat)
 	}
-
-	// ZAdd/ZIncrBy 返回的 err 只可能是 Redis 本身故障
-	delta := p.Direction - direction
-	if err := redis.DoVote(p.PostID, uid, p.Direction, delta); err != nil {
-		zap.L().Error("redis dolike failed", zap.Error(err), zap.Int64("post_id", p.PostID))
-		return pkg.WrapBizError(pkg.CodeServerBusy, err)
-	}
 	return nil
-
 }
 
 // 同步postid - votenum 到mysql
