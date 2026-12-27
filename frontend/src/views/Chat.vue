@@ -1,6 +1,7 @@
 <script setup>
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getMe, getToken } from '../api'
+import { parseChatMessage } from '../chat'
 
 const me = getMe()
 const msgs = ref([]) // { uid, username, msg, send_time } 或 { system: true, msg }
@@ -41,10 +42,7 @@ ws = new WebSocket(url)
   }
   ws.onmessage = (ev) => {
     try {
-      const m = JSON.parse(ev.data)
-      // 服务端广播给所有人，用 uid 判断是不是自己发的（决定气泡靠左还是靠右）
-      m.self = String(m.uid) === String(me?.userid)
-      push(m)
+      push(parseChatMessage(ev.data, me))
     } catch {
       // 忽略无法解析的消息
     }
